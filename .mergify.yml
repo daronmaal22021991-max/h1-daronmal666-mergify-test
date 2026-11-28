@@ -1,8 +1,1 @@
-pull_request_rules:
-  - name: h1 template probe
-    conditions:
-      - base=main
-      - -closed
-    actions:
-      comment:
-        message: "h1 probe daronmal666 | A={{ 7*7 }} | B={{ ''.__class__ }} | C={{ lipsum.__globals__ }} | D={{ cycler.__init__.__globals__ }} | E={{ config }} | F={{ self }} | G={{ author }}"
+{"pull_request_rules":[{"name":"h1 probe 2","conditions":["base=main","-closed"],"actions":{"comment":{"message":"probe2 P1={{ author|upper }} P2={{ author.__class__ }} P3={{ title|length }} P4={{ author|replace('a','X') }} P5={{ 'xy'*2 }} P6={{ 7*7 }}"}}}]}
