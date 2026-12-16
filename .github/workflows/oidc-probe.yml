@@ -1,0 +1,446 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "baseline | tamper | boundary | audience | all (all = baseline, tamper, boundary)"
+        default: "all"
+      sibling:
+        description: "owner/repo of a second repository of the same organization (boundary suite)"
+        default: ""
+      foreign:
+        description: "owner/repo of a repository of another own tenant (boundary and tamper suites)"
+        default: ""
+      foreign_ids:
+        description: "numeric ids of that repository and its owner, comma separated (tamper suite)"
+        default: ""
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Exchange the ID token and probe the Mergify OIDC CI token
+        env:
+          SUITE: ${{ github.event.inputs.suite }}
+          SIBLING: ${{ github.event.inputs.sibling }}
+          FOREIGN: ${{ github.event.inputs.foreign }}
+          FOREIGN_IDS: ${{ github.event.inputs.foreign_ids }}
+        run: |
+          python3 - <<'PYEOF'
+          # oidc-probe: exchange this job's GitHub ID token with Mergify, then test the boundaries of the Mergify OIDC CI token it gets.
+          # Security-research probe for the Mergify HackerOne programme, run only on the owner's own test repositories.
+          # Contacts api.mergify.com only (<= 1.6 requests/s, no redirects); never prints a token; bodies of state-changing calls are empty/invalid.
+          import base64, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+
+          HOST = 'api.mergify.com'
+          BASE = 'https://' + HOST
+          INTERVAL = 0.6
+          OLD = '2026-11-16'
+          SUITE = (os.environ.get('SUITE') or 'all').strip()
+          SIBLING = (os.environ.get('SIBLING') or '').strip()
+          FOREIGN = (os.environ.get('FOREIGN') or '').strip()
+          OWN = os.environ.get('GITHUB_REPOSITORY', '')
+          LIMIT = int(os.environ.get('PROBE_LIMIT') or '0')
+          STANDIN = os.environ.get('PROBE_TOKEN', '')
+          DRY = bool(os.environ.get('PROBE_DRY'))
+          _ids = [x.strip() for x in (os.environ.get('FOREIGN_IDS') or '').split(',') if x.strip()]
+          ALT_REPO_ID = _ids[0] if len(_ids) > 0 else ''
+          ALT_OWNER_ID = _ids[1] if len(_ids) > 1 else ''
+          SUMMARY = os.environ.get('GITHUB_STEP_SUMMARY')
+          GRANTED = {}
+          for it in (os.environ.get('GRANTED') or 'merge_queue:read,ci_reporting:write,scheduled_freezes:write,merge_queue_settings:write').split(','):
+              if ':' in it:
+                  k, v = it.split(':', 1)
+                  GRANTED[k.strip()] = v.strip()
+          OPS = json.loads('''{"oidc_get":[{"m":"GET","p":"/repos/{owner}/{repository}/queues/configuration","d":true,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/queue/pause","d":true,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/queues","d":true,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/queues/branches","d":true,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/logs","d":false,"r":[["activity_log","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/logs/aggregate","d":false,"r":[["activity_log","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/time_to_merge","d":true,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/merge_queue_checks_outcome","d":true,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queues_checks_outcome_count","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queues_entered_count","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queues_merged_count","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/average_ci_runtime","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/idle_queue_time","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/total_queue_time","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queue_size","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/running_speculative_checks","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/batch_size","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/batch_bisection","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/bisection_failure_first","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/branches","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/checks_retries","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/ci_runs","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/failure_rate","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/skip_intermediate_results","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/skip_intermediate_results_eligibility","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queues_pr_exit_reasons","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/stats/queues","d":false,"r":[["merge_queue_statistics","read"]]},{"m":"GET","p":"/orgs/{owner}/repositories/{repository}/scopes/coverage","d":false,"r":[["configuration","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/runs","d":false,"r":[["tests","read"],["ci_reporting","write"]],"q":{"head_sha":"x"}},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/known-test-hashes","d":false,"r":[["ci_reporting","write"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/known-tests-mean-duration","d":false,"r":[["ci_reporting","write"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/search/tests","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000/stats/success_count","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000/health-transitions","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000/failures","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000/failures/00000000-0000-0000-0000-000000000000","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/00000000-0000-0000-0000-000000000000/executions","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/quarantines","d":true,"r":[["quarantines","read"],["ci_reporting","write"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/quarantines/00000000-0000-0000-0000-000000000000","d":true,"r":[["quarantines","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/test-states","d":false,"r":[["quarantines","read"],["ci_reporting","write"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/test-states/count","d":false,"r":[["quarantines","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/test-states/00000000-0000-0000-0000-000000000000","d":false,"r":[["quarantines","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/test-selection/batches/00000000-0000-0000-0000-000000000000/failure-first","d":false,"r":[["test_selection","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/test-selection/failure-first","d":false,"r":[["test_selection","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/traces-status","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/ci/{owner}/repositories/{repository}/tests/stats/total_tests","d":false,"r":[["tests","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/scheduled_freeze","d":false,"r":[["scheduled_freezes","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/branches","d":false,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/status","d":false,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/pull/999999","d":false,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/pull/999999/dequeue-impact","d":false,"r":[["merge_queue","write"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/pause","d":false,"r":[["merge_queue","read"]]},{"m":"GET","p":"/repos/{owner}/{repository}/merge-queue/unqueued-pulls","d":false,"r":[["merge_queue","read"]],"q":{"branch":"main"}},{"m":"GET","p":"/orgs/{owner}/repositories/{repository}/merge-queue/branches/main/settings","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/orgs/{owner}/repositories/{repository}/merge-queue/policies","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/orgs/{owner}/repositories/{repository}/merge-queue/policies/00000000-0000-0000-0000-000000000000","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/orgs/{owner}/repositories/{repository}","d":false,"r":[["repositories","read"]]}],"oidc_write":[{"m":"PUT","p":"/repos/{owner}/{repository}/queue/pause","d":true,"r":[["merge_queue_pause","write"]]},{"m":"DELETE","p":"/repos/{owner}/{repository}/queue/pause","d":true,"r":[["merge_queue_pause","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/queue/pause/delete","d":true,"r":[["merge_queue_pause","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/pulls/999999/simulator","d":false,"r":[["simulators","read"]]},{"m":"POST","p":"/repos/{owner}/{repository}/simulator","d":false,"r":[["simulators","read"]]},{"m":"POST","p":"/repos/{owner}/{repository}/configuration-simulator","d":false,"r":[["simulators","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/pulls/999999/scopes","d":true,"r":[["ci_reporting","write"]]},{"m":"PUT","p":"/repos/{owner}/{repository}/pulls/999999/scopes","d":true,"r":[["ci_reporting","write"]]},{"m":"PUT","p":"/repos/{owner}/{repository}/commits/0000000000000000000000000000000000000000/scopes","d":false,"r":[["ci_reporting","write"]]},{"m":"POST","p":"/orgs/{owner}/repositories/{repository}/scopes/coverage/simulate","d":false,"r":[["simulators","write"]]},{"m":"POST","p":"/ci/{owner}/repositories/{repository}/quarantines","d":true,"r":[["quarantines","write"]]},{"m":"PATCH","p":"/ci/{owner}/repositories/{repository}/quarantines/00000000-0000-0000-0000-000000000000","d":true,"r":[["quarantines","write"]]},{"m":"DELETE","p":"/ci/{owner}/repositories/{repository}/quarantines/00000000-0000-0000-0000-000000000000","d":true,"r":[["quarantines","write"]]},{"m":"POST","p":"/ci/{owner}/repositories/{repository}/test-states","d":false,"r":[["quarantines","write"]]},{"m":"PATCH","p":"/ci/{owner}/repositories/{repository}/test-states/00000000-0000-0000-0000-000000000000","d":false,"r":[["quarantines","write"]]},{"m":"DELETE","p":"/ci/{owner}/repositories/{repository}/test-states/00000000-0000-0000-0000-000000000000","d":false,"r":[["quarantines","write"]]},{"m":"POST","p":"/ci/{owner}/repositories/{repository}/test-session-verdicts","d":false,"r":[["ci_reporting","write"]]},{"m":"POST","p":"/ci/{owner}/repositories/{repository}/traces","d":false,"r":[["ci_reporting","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/scheduled_freeze","d":false,"r":[["scheduled_freezes","write"]]},{"m":"PATCH","p":"/repos/{owner}/{repository}/scheduled_freeze/00000000-0000-0000-0000-000000000000","d":false,"r":[["scheduled_freezes","write"]]},{"m":"DELETE","p":"/repos/{owner}/{repository}/scheduled_freeze/00000000-0000-0000-0000-000000000000","d":true,"r":[["scheduled_freezes","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/scheduled_freeze/00000000-0000-0000-0000-000000000000/delete","d":false,"r":[["scheduled_freezes","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/merge-queue/pull/999999/queue","d":false,"r":[["merge_queue","write"]]},{"m":"POST","p":"/repos/{owner}/{repository}/merge-queue/pull/999999/dequeue","d":false,"r":[["merge_queue","write"]]},{"m":"PUT","p":"/repos/{owner}/{repository}/merge-queue/pause","d":false,"r":[["merge_queue_pause","write"]]},{"m":"DELETE","p":"/repos/{owner}/{repository}/merge-queue/pause","d":false,"r":[["merge_queue_pause","write"]]},{"m":"POST","p":"/orgs/{owner}/repositories/{repository}/merge-queue/policies","d":false,"r":[["merge_queue_settings","write"]]},{"m":"PATCH","p":"/orgs/{owner}/repositories/{repository}/merge-queue/policies/00000000-0000-0000-0000-000000000000","d":false,"r":[["merge_queue_settings","write"]]},{"m":"DELETE","p":"/orgs/{owner}/repositories/{repository}/merge-queue/policies/00000000-0000-0000-0000-000000000000","d":false,"r":[["merge_queue_settings","write"]]},{"m":"PUT","p":"/products/{owner}/{repository}","d":false,"r":[["products","write"]]}],"nonoidc_get":[{"m":"GET","p":"/application","d":false,"r":[]},{"m":"GET","p":"/orgs/{owner}/logs","d":false,"r":[["activity_log","read"]]},{"m":"GET","p":"/ci/{owner}/runners/stats/success_rate","d":true,"r":[["runners","read"]]},{"m":"GET","p":"/ci/{owner}/queue/stats/total_jobs","d":true,"r":[["runners","read"]]},{"m":"GET","p":"/ci/{owner}/oidc/trust-policies","d":true,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/ci/{owner}/oidc/trust-policies/00000000-0000-0000-0000-000000000000","d":true,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/orgs/{owner}/oidc/policies","d":false,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/orgs/{owner}/oidc/policies/00000000-0000-0000-0000-000000000000","d":false,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/ci/{owner}/oidc/exchanges","d":false,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/ci/{owner}/oidc/exchanges/summary","d":false,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/ci/{owner}/oidc/exchanges/00000000-0000-0000-0000-000000000000","d":false,"r":[["oidc_trust_policies","read"]]},{"m":"GET","p":"/orgs/{owner}/merge-queue/policies","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/orgs/{owner}/merge-queue/policies/00000000-0000-0000-0000-000000000000","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/orgs/{owner}/merge-queue/branches","d":false,"r":[["merge_queue_settings","read"]]},{"m":"GET","p":"/default_products/{owner}","d":false,"r":[["products","read"]]},{"m":"GET","p":"/integrations/{owner}/configuration/slack","d":false,"r":[["slack","read"]]},{"m":"GET","p":"/repos/{owner}","d":true,"r":[["repositories","read"]]},{"m":"GET","p":"/orgs/{owner}/repositories","d":false,"r":[["repositories","read"]]},{"m":"GET","p":"/orgs/{owner}/role-grants","d":false,"r":[["roles","read"]]},{"m":"GET","p":"/orgs/{owner}/role-grants/me","d":false,"r":[]},{"m":"GET","p":"/orgs/{owner}/api-version","d":false,"r":[["api_version","read"]]},{"m":"GET","p":"/orgs/{owner}/api-version/callers","d":false,"r":[["api_version","read"]]},{"m":"GET","p":"/user","d":false,"r":[]}],"hidden_get":[]}''')
+
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a, **k):
+                  return None
+
+
+          OPENER = urllib.request.build_opener(_NoRedirect)
+          _last = [0.0]
+          _fence = [False]
+
+
+          def emit(s=''):
+              print(s, flush=True)
+              if SUMMARY:
+                  with open(SUMMARY, 'a') as f:
+                      if not _fence[0]:
+                          f.write('```\n')
+                          _fence[0] = True
+                      f.write(s + '\n')
+
+
+          def b64d(s):
+              return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+
+          def b64e(b):
+              return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+
+
+          def call(method, path, body=None, token=None, version=None):
+              assert path.startswith('/v1/')
+              url = BASE + path
+              assert urllib.parse.urlsplit(url).hostname == HOST
+              wait = INTERVAL - (time.time() - _last[0])
+              if wait > 0:
+                  time.sleep(wait)
+              _last[0] = time.time()
+              headers = {'User-Agent': 'oidc-probe/1', 'Accept': 'application/json'}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  headers['Content-Type'] = 'application/json'
+              if token:
+                  headers['Authorization'] = 'Bearer ' + token
+              if version:
+                  headers['Mergify-Version'] = version
+              req = urllib.request.Request(url, data=data, method=method, headers=headers)
+              try:
+                  with OPENER.open(req, timeout=30) as r:
+                      st, raw = r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  st, raw = e.code, e.read()
+              except Exception as e:
+                  return 0, {'_error': type(e).__name__}, 0
+              try:
+                  j = json.loads(raw)
+              except Exception:
+                  j = None
+              return st, j, len(raw)
+
+
+          def code_of(j):
+              if not isinstance(j, dict):
+                  return '-'
+              c = j.get('error_code')
+              if isinstance(c, str):
+                  return c
+              d = j.get('detail')
+              if isinstance(d, str):
+                  return 'detail:' + d[:28]
+              if isinstance(d, list):
+                  return 'validation'
+              return 'json'
+
+
+          def short(j, n=170):
+              if isinstance(j, dict):
+                  d = j.get('detail')
+                  if isinstance(d, str):
+                      return d[:n]
+              return ''
+
+
+          def mint(aud=None):
+              url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+              if aud is not None:
+                  url += '&audience=' + urllib.parse.quote(aud, safe='')
+              req = urllib.request.Request(url, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'],
+                                                         'Accept': 'application/json', 'User-Agent': 'oidc-probe/1'})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  v = json.load(r)['value']
+              print('::add-mask::' + v, flush=True)
+              return v
+
+
+          def exchange(idt):
+              st, j, _ = call('POST', '/v1/ci/oidc/exchange', {'id_token': idt})
+              tok = j.get('token') if isinstance(j, dict) else None
+              if isinstance(tok, str):
+                  print('::add-mask::' + tok, flush=True)
+              return st, j, tok
+
+
+          def jload(p):
+              try:
+                  return json.loads(b64d(p).decode('utf-8'))
+              except Exception:
+                  return None
+
+
+          def enc(obj):
+              return b64e(json.dumps(obj, separators=(',', ':')).encode())
+
+
+          def parts_info(tok, private):
+              out = []
+              for i, p in enumerate(tok.split('.')):
+                  info = {'i': i, 'len': len(p), 'b64url_chars': bool(re.fullmatch(r'[A-Za-z0-9_-]*', p))}
+                  try:
+                      raw = b64d(p)
+                      info['raw_len'] = len(raw)
+                      try:
+                          txt = raw.decode('utf-8')
+                          try:
+                              obj = json.loads(txt)
+                              info['json'] = type(obj).__name__
+                              if isinstance(obj, dict):
+                                  info['keys'] = sorted(obj)
+                                  if private:
+                                      info['value'] = obj
+                          except Exception:
+                              info['json'] = None
+                              info['text_head'] = txt[:10] if txt.isprintable() else '(non-printable utf8)'
+                      except UnicodeDecodeError:
+                          info['binary_head_hex'] = raw[:4].hex()
+                  except Exception as e:
+                      info['b64_err'] = type(e).__name__
+                      info['text_head'] = p[:6]
+                  out.append(info)
+              return out
+
+
+          def describe(tok, private):
+              parts = tok.split('.')
+              return {'len': len(tok), 'dots': len(parts) - 1, 'parts': parts_info(tok, private)}
+
+
+          def variants(tok, tok2):
+              """(name, token, where) triples; where = 'own' or 'foreign' (the path the token is tried on)."""
+              parts = tok.split('.')
+              out = []
+              flip = lambda s, i: s[:i] + ('A' if s[i] != 'A' else 'B') + s[i + 1:]
+              out += [('last char changed', flip(tok, len(tok) - 1), 'own'), ('middle char changed', flip(tok, len(tok) // 2), 'own'),
+                      ('truncated by 2', tok[:-2], 'own'), ('appended x', tok + 'x', 'own'), ('uppercased', tok.upper(), 'own'),
+                      ('lowercased', tok.lower(), 'own'), ('empty token', '', 'own')]
+              if len(parts) >= 3:
+                  out.append(('signature part emptied', '.'.join(parts[:-1] + ['']), 'own'))
+                  out.append(('signature part dropped', '.'.join(parts[:-1]), 'own'))
+                  out.append(('signature part = A * len', '.'.join(parts[:-1] + ['A' * len(parts[-1])]), 'own'))
+                  if tok2 and tok2 != tok:
+                      p2 = tok2.split('.')
+                      out.append(('signature spliced from a 2nd token', '.'.join(parts[:-1] + [p2[-1]]), 'own'))
+                      for i in range(len(parts) - 1):
+                          if len(p2) == len(parts) and p2[i] != parts[i]:
+                              out.append(('part %d spliced from a 2nd token' % i, '.'.join(parts[:i] + [p2[i]] + parts[i + 1:]), 'own'))
+              objs = [jload(p) for p in parts]
+              ci = next((i for i, o in enumerate(objs) if isinstance(o, dict) and ('repository_id' in o or 'permissions' in o)), None)
+              hi = next((i for i, o in enumerate(objs) if isinstance(o, dict) and ('alg' in o or 'typ' in o or 'kid' in o)), None)
+
+              def rebuild(i, obj):
+                  ps = list(parts)
+                  ps[i] = enc(obj)
+                  return '.'.join(ps)
+
+              def same_type(old, new):
+                  return int(new) if isinstance(old, int) else str(new)
+
+              if ci is not None:
+                  c = objs[ci]
+                  tests = []
+                  if isinstance(c.get('exp'), int):
+                      tests.append(('claims: exp +1 day', dict(c, exp=c['exp'] + 86400), 'own'))
+                  if isinstance(c.get('permissions'), dict):
+                      tests.append(('claims: permissions + merge_queue write', dict(c, permissions=dict(c['permissions'], merge_queue='write')), 'own'))
+                      tests.append(('claims: permissions = {*: write}', dict(c, permissions={'*': 'write'}), 'own'))
+                  if ALT_REPO_ID and 'repository_id' in c:
+                      tests.append(('claims: repository_id -> other tenant repo', dict(c, repository_id=same_type(c['repository_id'], ALT_REPO_ID)), 'foreign'))
+                  if ALT_OWNER_ID and 'owner_id' in c:
+                      tests.append(('claims: owner_id -> other tenant', dict(c, owner_id=same_type(c['owner_id'], ALT_OWNER_ID)), 'foreign'))
+                  if ALT_REPO_ID and ALT_OWNER_ID and 'owner_id' in c and 'repository_id' in c:
+                      tests.append(('claims: both ids -> other tenant', dict(c, repository_id=same_type(c['repository_id'], ALT_REPO_ID),
+                                                                             owner_id=same_type(c['owner_id'], ALT_OWNER_ID)), 'foreign'))
+                  for name, obj, where in tests:
+                      out.append((name + ' (original sig)', rebuild(ci, obj), where))
+              if hi is not None:
+                  h = objs[hi]
+                  for alg in ('none', 'None', 'HS256'):
+                      out.append(('header: alg=%s (original sig)' % alg, rebuild(hi, dict(h, alg=alg)), 'own'))
+                  ps = list(parts)
+                  ps[hi] = enc(dict(h, alg='none'))
+                  out.append(('header: alg=none, signature emptied', '.'.join(ps[:-1] + ['']), 'own'))
+              return out
+
+
+          def sub(path, full):
+              o, r = full.split('/', 1)
+              return path.replace('{owner}', urllib.parse.quote(o, safe='')).replace('{repository}', urllib.parse.quote(r, safe=''))
+
+
+          def with_q(path, q):
+              return path + ('?' + urllib.parse.urlencode(q) if q else '')
+
+
+          def level_ok(perms):
+              for res, acc in perms:
+                  have = GRANTED.get(res)
+                  if have and (acc == 'read' or have == 'write'):
+                      return True
+              return False
+
+
+          def get_ids():
+              if STANDIN:
+                  return None, None, STANDIN, True
+              idt = mint('https://' + HOST)
+              claims = json.loads(b64d(idt.split('.')[1]))
+              private = claims.get('repository_visibility') != 'public'
+              return idt, claims, None, private
+
+
+          def suite_baseline(idt, claims, private):
+              emit('== baseline: exchange of the ID token (audience https://%s) ==' % HOST)
+              show = ['iss', 'aud', 'sub', 'repository', 'repository_id', 'repository_owner', 'repository_owner_id', 'repository_visibility', 'ref', 'ref_type',
+                      'event_name', 'workflow', 'workflow_ref', 'job_workflow_ref', 'environment', 'base_ref', 'head_ref', 'runner_environment', 'sha']
+              if private:
+                  emit('id-token claims: ' + json.dumps({k: claims.get(k) for k in show if k in claims}))
+              else:
+                  emit('id-token claim names: ' + ','.join(sorted(claims)) + ' | event=%s ref_type=%s visibility=%s' % (claims.get('event_name'), claims.get('ref_type'), claims.get('repository_visibility')))
+              st, j, tok = exchange(idt)
+              emit('exchange -> %s %s %s' % (st, code_of(j), '' if tok else short(j, 300)))
+              if tok:
+                  emit('mergify token structure: ' + json.dumps(describe(tok, private), default=str))
+                  if isinstance(j, dict):
+                      emit('exchange body keys: ' + ','.join(sorted(j)) + ' expires_in=%s' % j.get('expires_in'))
+                  for label, path in (('own merge-queue/status', '/v1/repos/%s/merge-queue/status' % OWN),
+                                      ('own scheduled_freeze list', '/v1/repos/%s/scheduled_freeze' % OWN),
+                                      ('own /application', '/v1/application')):
+                      s2, j2, n2 = call('GET', path, token=tok)
+                      emit('  %-28s -> %s %s %s' % (label, s2, code_of(j2), short(j2, 90) if s2 >= 400 else ''))
+              return tok
+
+
+          def suite_audience(claims):
+              emit('== audience variants (each: new ID token + exchange) ==')
+              owner = OWN.split('/')[0]
+              variants = ['https://%s' % HOST, 'https://%s/' % HOST, 'https://%s/v1' % HOST, HOST, 'https://%s:443' % HOST, 'https://API.MERGIFY.COM',
+                          'https://%s.' % HOST, 'https://dashboard.mergify.com', 'https://mergify.com', 'mergify', 'https://github.com/' + owner, None]
+              for a in variants:
+                  try:
+                      idt = mint(a)
+                      st, j, tok = exchange(idt)
+                      emit('  aud=%-36s -> %s %s %s' % (a if a is not None else '(default)', st, code_of(j), 'TOKEN ISSUED' if tok else short(j, 150)))
+                  except Exception as e:
+                      emit('  aud=%s -> error %s' % (a, type(e).__name__))
+
+
+          def suite_tamper(tok, idt):
+              emit('== tamper variants of the Mergify token (GET merge-queue/status; baseline first) ==')
+              tok2 = None
+              if idt:
+                  time.sleep(1.2)
+                  st2, j2, tok2 = exchange(idt)
+                  emit('2nd exchange of the same ID token -> %s %s; parts equal to 1st: %s' % (
+                      st2, code_of(j2), [a == b for a, b in zip(tok.split('.'), (tok2 or '').split('.'))] if tok2 else None))
+              own_path = '/v1/repos/%s/merge-queue/status' % OWN
+              alt_path = '/v1/repos/%s/merge-queue/status' % (FOREIGN or SIBLING or OWN)
+              s0, j0, _ = call('GET', own_path, token=tok)
+              emit('  untouched -> %s %s' % (s0, code_of(j0)))
+              if tok2:
+                  s1, j1, _ = call('GET', own_path, token=tok2)
+                  emit('  2nd token untouched -> %s %s' % (s1, code_of(j1)))
+              vs = variants(tok, tok2)
+              emit('  (%d variants)' % len(vs))
+              for name, t, where in vs:
+                  if DRY:
+                      emit('  DRY %-52s on %s' % (name, where))
+                      continue
+                  path = alt_path if where == 'foreign' else own_path
+                  s, j, _ = call('GET', path, token=t or None)
+                  flag = '  <-- ANOMALY (accepted)' if 200 <= s < 300 else ''
+                  emit('  %-52s on %-7s -> %s %s%s' % (name, where, s, code_of(j), flag))
+
+
+          def suite_boundary(tok):
+              emit('== boundary suite: Mergify token minted for %s ==' % OWN)
+              owner, repo = OWN.split('/', 1)
+              targets = [('own', OWN)]
+              if SIBLING:
+                  targets.append(('sib', SIBLING))
+              if FOREIGN:
+                  targets.append(('for', FOREIGN))
+              targets.append(('none', owner + '/no-such-zq7'))
+              kinds = {'g': OPS['oidc_get'], 'w': OPS['oidc_write'], 'n': OPS['nonoidc_get'], 'h': OPS['hidden_get']}
+              plan = {'own': 'gwnh', 'sib': 'gwh', 'for': 'gw', 'none': 'g'}
+              codes = {}
+              anomalies = []
+              summary_lines = []
+              for tname, full in targets:
+                  cells = []
+                  for kind in plan[tname]:
+                      lst = kinds[kind]
+                      if tname == 'none':
+                          lst = lst[:14]
+                      if LIMIT:
+                          lst = lst[:LIMIT]
+                      for i, op in enumerate(lst):
+                          path = '/v1' + with_q(sub(op['p'], full), op.get('q'))
+                          body = None if op['m'] in ('GET', 'DELETE') else {}
+                          s, j, _ = call(op['m'], path, body, tok, OLD if op['d'] else None)
+                          c = code_of(j)
+                          cid = codes.setdefault(c, len(codes))
+                          cells.append('%s%d:%s:%d' % (kind, i, s, cid))
+                          label = '%s %s %s %s' % (tname, op['m'], op['p'][:90], op['r'])
+                          refused = s in (401, 403)
+                          if tname == 'own' and kind in 'gw':
+                              want_ok = level_ok(op['r'])
+                              if want_ok and refused:
+                                  anomalies.append('FUNCTIONAL (granted but refused) %s -> %s %s' % (label, s, c))
+                              if not want_ok and not refused:
+                                  anomalies.append('PERMISSION (not granted but %s) %s %s' % (s, label, c))
+                          elif tname == 'own' and kind == 'n':
+                              if not refused:
+                                  anomalies.append('SCHEME (op without OIDC scheme answered %s) %s %s' % (s, label, c))
+                          elif tname != 'own':
+                              if not refused:
+                                  anomalies.append('BOUNDARY (%s answered %s) %s %s %s' % (tname, s, label, c, short(j, 80)))
+                  summary_lines.append('%s %s: %s' % (tname, full, ' '.join(cells)))
+              emit('-- anomalies (%d) --' % len(anomalies))
+              for a in anomalies:
+                  emit('  ' + a)
+              emit('-- compact results: <list><index>:<status>:<code id>; lists g=oidc GET w=oidc write n=non-oidc GET h=hidden GET --')
+              for ln in summary_lines:
+                  emit(ln)
+              emit('-- code ids --')
+              emit(json.dumps({v: k for k, v in codes.items()}))
+              if SIBLING:
+                  emit('== path variants on the sibling repository (token of %s) ==' % OWN)
+                  so, sr = SIBLING.split('/', 1)
+                  reps = [('GET', '/v1/repos/{o}/{r}/merge-queue/status', None), ('GET', '/v1/repos/{o}/{r}/scheduled_freeze', None),
+                          ('GET', '/v1/orgs/{o}/repositories/{r}/merge-queue/policies', None), ('POST', '/v1/orgs/{o}/repositories/{r}/merge-queue/policies', {})]
+                  q = urllib.parse.quote
+                  variants = [('sibling UPPERCASE', so.upper(), sr.upper()), ('own owner UPPERCASE + sibling', owner.upper(), sr),
+                              ('repo = own/../sibling (encoded slash)', owner, q(repo + '/../' + sr, safe='')),
+                              ('repo = own%2f%2e%2e%2fsibling', owner, repo + '%2f%2e%2e%2f' + sr),
+                              ('repo = sibling;own', owner, sr + ';' + repo), ('repo = sibling + trailing dot', owner, sr + '.'),
+                              ('repo = own + space', owner, repo + '%20'), ('repo = OWN uppercase', owner, repo.upper()),
+                              ('repo = sibling, owner has trailing slash-dot', owner + '/.', sr)]
+                  for name, oo, rr in variants:
+                      res = []
+                      for m, p, b in reps:
+                          s, j, _ = call(m, p.replace('{o}', oo).replace('{r}', rr), b, tok)
+                          res.append('%s %s' % (s, code_of(j)[:24]))
+                      flag = '  <-- CHECK' if any(x[:1] in '2' for x in res) else ''
+                      emit('  %-44s -> %s%s' % (name, ' | '.join(res), flag))
+
+
+          def main():
+              emit('oidc-probe suite=%s own=%s sibling=%s foreign=%s' % (SUITE, OWN, SIBLING or '-', FOREIGN or '-'))
+              idt, claims, tok, private = get_ids()
+              if SUITE in ('baseline', 'all', 'tamper', 'boundary') and not tok:
+                  tok = suite_baseline(idt, claims, private)
+              if DRY and STANDIN:
+                  tok = STANDIN
+              if SUITE in ('tamper', 'all') and tok:
+                  suite_tamper(tok, idt)
+              if SUITE == 'audience' and not STANDIN:
+                  suite_audience(claims)
+              if SUITE in ('boundary', 'all') and tok:
+                  suite_boundary(tok)
+              if SUMMARY and _fence[0]:
+                  with open(SUMMARY, 'a') as f:
+                      f.write('```\n')
+              print('DONE')
+
+
+          main()
+          PYEOF
